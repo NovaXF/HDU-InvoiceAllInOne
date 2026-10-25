@@ -26,8 +26,10 @@ def generate_stack_excel(
         ws.column_dimensions[chr(64 + i)].width = width
 
     title_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
-    title_font = Font(bold=True, size=12)
-    header_font = Font(bold=True)
+    title_font = Font(bold=True, size=12, color="FF000000")
+    header_font = Font(bold=True, color="FF000000")
+    body_font = Font(name="Calibri", size=11, color="FF000000")
+    body_fill = PatternFill(fill_type="solid", fgColor="FFFFFFFF")
     thin_border = Border(
         left=Side(style="thin"),
         right=Side(style="thin"),
@@ -46,6 +48,7 @@ def generate_stack_excel(
     for col, header in enumerate(headers, 1):
         cell = ws.cell(row=2, column=col, value=header)
         cell.font = header_font
+        cell.fill = body_fill
         cell.border = thin_border
         cell.alignment = center
 
@@ -63,6 +66,10 @@ def generate_stack_excel(
         ]
         for col, value in enumerate(values, 1):
             cell = ws.cell(row=row, column=col, value=value)
+            cell.font = body_font
+            cell.fill = body_fill
+            if col in (3, 4):
+                cell.number_format = "@"
             cell.border = thin_border
             cell.alignment = left_wrap if col == 2 else center
 
@@ -72,6 +79,8 @@ def generate_stack_excel(
         ws.cell(row=row, column=1, value=len(stack.invoices) + 1 + j)
         for col in range(1, len(headers) + 1):
             cell = ws.cell(row=row, column=col)
+            cell.font = body_font
+            cell.fill = body_fill
             cell.border = thin_border
             cell.alignment = center
 

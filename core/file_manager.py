@@ -1,6 +1,9 @@
 import json
+import os
 import shutil
+import stat
 import tempfile
+import time
 from pathlib import Path
 
 from core.excel_writer import generate_stack_excel
@@ -8,6 +11,28 @@ from models.invoice import Batch, DateGroup, OrderScreenshot, Stack
 
 
 STATE_FILE = "invoices.json"
+
+
+def _remove_tree(path: Path, *, ignore_errors: bool = False) -> None:
+    def retry_readonly(operation, filename, exc_info):
+        error = exc_info[1]
+        if not isinstance(error, PermissionError):
+            raise error
+        # copy2 preserves the Windows read-only flag of invoice PDFs/images.
+        os.chmod(filename, os.stat(filename).st_mode | stat.S_IWRITE)
+        operation(filename)
+
+    for attempt in range(3):
+        try:
+            if path.exists():
+                shutil.rmtree(path, onerror=retry_readonly)
+            return
+        except OSError:
+            if attempt == 2:
+                if not ignore_errors:
+                    raise
+                return
+            time.sleep(0.1 * (attempt + 1))
 
 
 def _state_path_for_stack(stack_dir: Path) -> Path:
@@ -212,7 +237,7 @@ def _prepare_stack(batch: Batch, stack: Stack, reimburser: str) -> tuple[Path, P
         generate_stack_excel(stack, batch.date_str, batch.output_dir, reimburser, stack_dir=temp_dir)
         _write_stack_state(batch, stack, temp_dir)
     except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        _remove_tree(temp_dir, ignore_errors=True)
         raise
     return temp_dir, target_dir, stack_result
 
@@ -244,19 +269,28 @@ def materialize_selected_stacks(
                     backup_dir.rename(target_dir)
                 raise
             replaced.append((target_dir, backup_dir))
-        for _, backup_dir in replaced:
-            if backup_dir is not None:
-                shutil.rmtree(backup_dir, ignore_errors=True)
     except Exception:
         for target_dir, backup_dir in reversed(replaced):
             if target_dir.exists():
-                shutil.rmtree(target_dir, ignore_errors=True)
+                _remove_tree(target_dir, ignore_errors=True)
             if backup_dir is not None and backup_dir.exists():
                 backup_dir.rename(target_dir)
         for temp_dir, _, _ in prepared:
             if temp_dir.exists():
-                shutil.rmtree(temp_dir, ignore_errors=True)
+                _remove_tree(temp_dir, ignore_errors=True)
         raise
+
+    # Replacement is committed. A cleanup failure must never roll back to
+    # backups that may already have been partly or completely deleted.
+    for (_, backup_dir), (_, _, result) in zip(replaced, prepared):
+        if backup_dir is not None:
+            try:
+                _remove_tree(backup_dir)
+            except OSError as exc:
+                result["cleanup_warning"] = (
+                    f"新内容已保存，但旧备份未能清理：{backup_dir}\n"
+                    f"请关闭占用该目录的程序后删除此备份。原因：{exc}"
+                )
 
     if batch.active_stack_index is not None:
         active = next((s for s in batch.stacks if s.index == batch.active_stack_index), None)

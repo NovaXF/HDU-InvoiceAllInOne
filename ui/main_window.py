@@ -1,5 +1,6 @@
 import json
 import subprocess
+from html import escape
 from copy import deepcopy
 from functools import wraps
 from pathlib import Path
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListView,
     QMainWindow,
-    QMessageBox,
+    QMessageBox as QtMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -76,6 +77,42 @@ from models.invoice import Batch, DateGroup, Invoice, OrderScreenshot
 ICON_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
 DEFAULT_THEME_KEY = "indigo_khaki"
 THEMED_SVG_PIXMAP_CACHE: dict[tuple[str, str, int], QPixmap] = {}
+
+
+class QMessageBox(QtMessageBox):
+    """Keep every prompt on Qt's styled surface instead of the OS dark dialog."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setOption(QtMessageBox.Option.DontUseNativeDialog, True)
+
+    @classmethod
+    def _show(cls, parent, title, text, icon, buttons, defaultButton):
+        dialog = cls(parent)
+        dialog.setWindowTitle(title)
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(text)
+        dialog.setIcon(icon)
+        dialog.setStandardButtons(buttons)
+        if defaultButton != cls.NoButton:
+            dialog.setDefaultButton(defaultButton)
+        return dialog.exec()
+
+    @classmethod
+    def information(cls, parent, title, text, buttons=QtMessageBox.Ok, defaultButton=QtMessageBox.NoButton):
+        return cls._show(parent, title, text, cls.Information, buttons, defaultButton)
+
+    @classmethod
+    def warning(cls, parent, title, text, buttons=QtMessageBox.Ok, defaultButton=QtMessageBox.NoButton):
+        return cls._show(parent, title, text, cls.Warning, buttons, defaultButton)
+
+    @classmethod
+    def critical(cls, parent, title, text, buttons=QtMessageBox.Ok, defaultButton=QtMessageBox.NoButton):
+        return cls._show(parent, title, text, cls.Critical, buttons, defaultButton)
+
+    @classmethod
+    def question(cls, parent, title, text, buttons=QtMessageBox.Yes | QtMessageBox.No, defaultButton=QtMessageBox.NoButton):
+        return cls._show(parent, title, text, cls.Question, buttons, defaultButton)
 
 THEMES = {
     "indigo_khaki": {
@@ -2935,6 +2972,15 @@ class MainWindow(QMainWindow):
                 selection-background-color: {primary_soft};
                 selection-color: {selected_text};
             }}
+            QMessageBox {{ background: {surface}; color: {text}; }}
+            QMessageBox QLabel {{ background: transparent; color: {text}; }}
+            QMessageBox QPushButton {{
+                background: {surface_alt}; color: {text};
+                border: 1px solid {border}; border-radius: 8px;
+                padding: 8px 16px;
+            }}
+            QMessageBox QPushButton:hover {{ background: {primary_soft}; }}
+            QMessageBox QPushButton:default {{ border: 2px solid {primary}; }}
             QFrame#Sidebar {{
                 background: {surface};
                 border: 1px solid {border};
@@ -4465,23 +4511,26 @@ class MainWindow(QMainWindow):
         message_box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         message_box.setIcon(QMessageBox.Warning)
         message_box.setWindowTitle("重复发票")
+        message_box.setTextFormat(Qt.RichText)
         message_box.setText(
-            f"发现相同发票号码，新增项已从工作区移除。\n"
-            f"{duplicate_key}\n"
-            f"已有位置：{location}\n\n"
-            f"新文件：{imported.source_path}\n"
-            f"已有文件：{duplicate.source_path}\n\n"
-            "可将新增的重复 PDF 移入回收站，已录入发票会保留。"
+            f"<p style='color:{self._current_theme()['danger']}; font-weight:bold'>"
+            "已自动删除列表中重复发票</p>"
+            f"<p>{escape(duplicate_key)}<br>已有位置：{escape(location)}</p>"
+            f"<p>新文件：{escape(str(imported.source_path))}<br>"
+            f"已有文件：{escape(str(duplicate.source_path))}</p>"
+            "<p>本地文件尚未删除。下方删除按钮会将新导入的重复 PDF 本地文件移入回收站，已有发票保留。</p>"
         )
         open_new_button = message_box.addButton("定位新文件", QMessageBox.ActionRole)
         open_old_button = message_box.addButton("定位历史文件", QMessageBox.ActionRole)
-        delete_button = message_box.addButton("删除新增的重复发票", QMessageBox.DestructiveRole)
+        delete_button = message_box.addButton("删除重复发票本地文件", QMessageBox.DestructiveRole)
         protected_paths = {
             path.resolve() for invoice in self.invoices
             for path in (invoice.source_path, invoice.output_path) if path is not None
         }
         delete_button.setEnabled(imported.source_path.resolve() not in protected_paths)
-        message_box.addButton(QMessageBox.Ok)
+        keep_button = message_box.addButton("保留本地文件", QMessageBox.AcceptRole)
+        message_box.setDefaultButton(keep_button)
+        message_box.setEscapeButton(keep_button)
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
         self.raise_()
@@ -5017,4 +5066,8 @@ class MainWindow(QMainWindow):
             f"第{r['stack_index']}叠：{r['count']} 张发票，{r['screenshot_count']} 张截图，¥{r['total']:.2f}，状态文件：{Path(r['folder']) / STATE_FILE}"
             for r in results
         )
-        return f"{prefix} {len(results)} 叠：\n{summary}\n\n总输出目录：{self.edit_output.text().strip()}"
+        message = f"{prefix} {len(results)} 叠：\n{summary}\n\n总输出目录：{self.edit_output.text().strip()}"
+        warnings = [r["cleanup_warning"] for r in results if r.get("cleanup_warning")]
+        if warnings:
+            message += "\n\n注意：\n" + "\n\n".join(warnings)
+        return message

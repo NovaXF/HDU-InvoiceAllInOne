@@ -28,8 +28,12 @@ def extract_invoice_data(pdf_path: Path) -> InvoiceParseResult:
     with pdfplumber.open(pdf_path) as pdf:
         text = ""
         item_names: list[str] = []
+        spatial_number = None
         for page in pdf.pages:
-            text += page.extract_text() or ""
+            page_text = page.extract_text() or ""
+            text += page_text + "\n"
+            if spatial_number is None:
+                spatial_number = _parse_invoice_number(page_text) or _parse_invoice_number_from_page(page)
             page_items = _parse_item_names_from_page(page)
             item_names.extend(page_items)
 
@@ -37,7 +41,7 @@ def extract_invoice_data(pdf_path: Path) -> InvoiceParseResult:
     return InvoiceParseResult(
         amount=amount,
         invoice_code=_parse_invoice_code(text),
-        invoice_number=_parse_invoice_number(text),
+        invoice_number=spatial_number or _parse_invoice_number(text),
         invoice_date=_parse_invoice_date(text),
         item_names=item_names or None,
     )
@@ -81,6 +85,21 @@ def _parse_invoice_number(text: str) -> Optional[str]:
     )
     if match:
         return "".join(match.group(1).split())
+    return None
+
+
+def _parse_invoice_number_from_page(page) -> Optional[str]:
+    """Read the number beside its label even when PDF text objects are out of order."""
+    for word in page.extract_words():
+        label = unicodedata.normalize("NFKC", word["text"])
+        if not re.search(r'(?:发票|票据)号(?:码)?', label):
+            continue
+        band = page.crop((max(page.bbox[0], word["x0"] - 2),
+                          max(page.bbox[1], word["top"] - 3), page.bbox[2],
+                          min(page.bbox[3], word["bottom"] + 3)))
+        number = _parse_invoice_number(band.extract_text() or "")
+        if number:
+            return number
     return None
 
 

@@ -7,12 +7,13 @@ from tempfile import TemporaryDirectory
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt, QTimer, QPointF
-from PySide6.QtGui import QFontMetrics, QDropEvent
-from PySide6.QtWidgets import QApplication, QMessageBox, QStyleOptionViewItem, QTreeWidgetItemIterator
+from PySide6.QtGui import QColor, QFontMetrics, QDropEvent, QPalette
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QStyleOptionViewItem, QTreeWidgetItemIterator
 from PySide6.QtTest import QTest
 
 from models.invoice import Invoice, OrderScreenshot, Stack, DateGroup
 from ui.main_window import MainWindow, ParseWorker
+from ui.main_window import QMessageBox as ThemedMessageBox, THEMES
 from core.pdf_parser import InvoiceParseResult, _parse_invoice_number
 from core.app_updates import Release
 from app_version import APP_VERSION
@@ -27,6 +28,13 @@ class TestWindow(MainWindow):
 
 
 class StackWorkflowTests(unittest.TestCase):
+    def test_save_summary_displays_backup_cleanup_failure(self):
+        warning = "新内容已保存，但旧备份未能清理：example.backup-123"
+        result = {"stack_index": 1, "count": 1, "screenshot_count": 0,
+                  "total": 10, "folder": "output", "cleanup_warning": warning}
+        message = self.window._format_results([result], "已保存并输出")
+        self.assertIn(warning, message)
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -252,7 +260,10 @@ class StackWorkflowTests(unittest.TestCase):
         imported = Invoice(Path("renamed.pdf"), amount=16, invoice_number="12345678")
         def click_delete():
             dialog = self.app.activeModalWidget()
-            button = next(button for button in dialog.buttons() if button.text() == "删除新增的重复发票")
+            self.assertIn("已自动删除列表中重复发票", dialog.text())
+            self.assertIn("本地文件尚未删除", dialog.text())
+            self.assertEqual(dialog.defaultButton().text(), "保留本地文件")
+            button = next(button for button in dialog.buttons() if button.text() == "删除重复发票本地文件")
             self.assertTrue(button.isEnabled())
             button.click()
         QTimer.singleShot(0, click_delete)
@@ -260,6 +271,31 @@ class StackWorkflowTests(unittest.TestCase):
             self.window._show_duplicate_invoice_dialog(imported, existing)
         recycle.assert_called_once_with(imported.source_path)
         self.assertIn(existing, self.window.invoices)
+
+    def test_prompts_follow_selected_theme_with_dark_system_palette(self):
+        original = self.app.palette()
+        dark = QPalette(original)
+        dark.setColor(QPalette.Window, QColor("#202020"))
+        dark.setColor(QPalette.WindowText, QColor("#ffffff"))
+        self.app.setPalette(dark)
+        try:
+            for key, theme in THEMES.items():
+                self.window._select_theme(key)
+                observed = {}
+                def close_dialog():
+                    dialog = self.app.activeModalWidget()
+                    observed["native_disabled"] = dialog.testOption(ThemedMessageBox.Option.DontUseNativeDialog)
+                    label = dialog.findChild(QLabel, "qt_msgbox_label")
+                    observed["text"] = label.palette().color(QPalette.WindowText).name()
+                    observed["background"] = dialog.palette().color(QPalette.Window).name()
+                    dialog.button(QMessageBox.Ok).click()
+                QTimer.singleShot(0, close_dialog)
+                ThemedMessageBox.information(self.window, "提示", "当前没有已解锁的日期，无需输出。")
+                self.assertTrue(observed["native_disabled"])
+                self.assertEqual(observed["text"], theme["text"])
+                self.assertEqual(observed["background"], theme["panel"])
+        finally:
+            self.app.setPalette(original)
 
     def test_duplicate_number_checked_even_when_amount_is_unrecognized(self):
         existing = self.add_invoices([16])[0]
@@ -279,9 +315,9 @@ class StackWorkflowTests(unittest.TestCase):
         imported = Invoice(existing.source_path)
         def click_ok():
             dialog = self.app.activeModalWidget()
-            button = next(button for button in dialog.buttons() if button.text() == "删除新增的重复发票")
+            button = next(button for button in dialog.buttons() if button.text() == "删除重复发票本地文件")
             self.assertFalse(button.isEnabled())
-            dialog.button(QMessageBox.Ok).click()
+            dialog.defaultButton().click()
         QTimer.singleShot(0, click_ok)
         with patch("ui.main_window.recycle_file") as recycle:
             self.window._show_duplicate_invoice_dialog(imported, existing)
@@ -300,7 +336,7 @@ class StackWorkflowTests(unittest.TestCase):
             observed["modal"] = dialog.windowModality()
             observed["minimized"] = self.window.isMinimized()
             observed["main_on_top"] = bool(self.window.windowFlags() & Qt.WindowStaysOnTopHint)
-            dialog.button(QMessageBox.Ok).click()
+            dialog.defaultButton().click()
         QTimer.singleShot(0, close_dialog)
         self.window._show_duplicate_invoice_dialog(imported, existing)
         self.assertTrue(observed["on_top"])
