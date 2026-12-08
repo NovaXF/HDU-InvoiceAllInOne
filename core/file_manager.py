@@ -7,7 +7,10 @@ import time
 from pathlib import Path
 
 from core.excel_writer import generate_stack_excel
-from models.invoice import Batch, DateGroup, OrderScreenshot, Stack
+from core.invoice_checks import duplicate_messages, missing_number_messages
+from core.pdf_parser import extract_invoice_data
+from core.stack_paths import folder_metadata, natural_key, stack_invoice_paths
+from models.invoice import Batch, DateGroup, Invoice, OrderScreenshot, Stack
 
 
 STATE_FILE = "invoices.json"
@@ -60,11 +63,12 @@ def _write_stack_state(batch: Batch, stack: Stack, stack_dir: Path | None = None
 
 
 def save_batch(batch: Batch) -> None:
+    _validate_output_duplicates(batch, batch.stacks)
     for stack in batch.stacks:
         _write_stack_state(batch, stack)
 
 
-def load_batch(path: Path) -> Batch:
+def load_batch(path: Path, warnings: list[str] | None = None) -> Batch:
     stack_dir = path if path.is_dir() else path.parent
     json_path = path if path.is_file() else _state_path_for_stack(stack_dir)
     if not json_path.is_file():
@@ -74,12 +78,48 @@ def load_batch(path: Path) -> Batch:
     batch = Batch.from_dict(data)
     batch.stack_dir = stack_dir
     batch.output_dir = stack_dir.parent
+    metadata = folder_metadata(stack_dir)
+    active = next((s for s in batch.stacks if s.index == batch.active_stack_index), None)
+    selected = [active] if active is not None else batch.stacks
+    if metadata and len(selected) == 1:
+        folder_date, folder_index = metadata
+        stack = selected[0]
+        if warnings is not None and (batch.date_str, stack.index) != metadata:
+            warnings.append(f"目录与旧记录不一致，按目录载入：{stack_dir}；"
+                            f"旧记录 {batch.date_str} 第{stack.index}叠；"
+                            f"目录 {folder_date} 第{folder_index}叠（未修改原文件）")
+        batch.date_str = folder_date
+        stack.index = folder_index
+        batch.stacks = [stack]
+        batch.active_stack_index = folder_index
+        for inv in stack.invoices:
+            inv.stack_index = folder_index
+        for shot in batch.screenshots:
+            if shot.matched_invoice_id in {inv.invoice_id for inv in stack.invoices}:
+                shot.matched_stack_index = folder_index
     for invoice in batch.all_invoices():
-        if invoice.output_path and invoice.output_path.is_file():
+        local = next((path for path in stack_invoice_paths(stack_dir, invoice.filename) if path.is_file()), None)
+        if local is not None:
+            invoice.source_path = local
+            invoice.output_path = local
+            invoice.is_existing = True
+        elif invoice.output_path and invoice.output_path.is_file():
             invoice.source_path = invoice.output_path
             invoice.is_existing = True
+        if invoice.unique_key is None:
+            try:
+                invoice.invoice_number = extract_invoice_data(invoice.source_path).invoice_number
+            except Exception as exc:
+                if warnings is not None:
+                    warnings.append(f"补读发票号码失败：{invoice.source_path}：{exc}")
+            if warnings is not None:
+                warnings.extend(missing_number_messages([(invoice, f"{stack_dir} / {invoice.filename}")]))
     for screenshot in batch.screenshots:
-        if screenshot.output_path and screenshot.output_path.is_file():
+        local = stack_dir / "订单截图" / screenshot.filename
+        if local.is_file():
+            screenshot.source_path = local
+            screenshot.output_path = local
+        elif screenshot.output_path and screenshot.output_path.is_file():
             screenshot.source_path = screenshot.output_path
     return batch
 
@@ -87,7 +127,9 @@ def load_batch(path: Path) -> Batch:
 def discover_state_files(parent_dir: Path) -> list[Path]:
     if not parent_dir.is_dir():
         raise FileNotFoundError("未找到可扫描的目录。")
-    return sorted(path for path in parent_dir.rglob(STATE_FILE) if path.is_file())
+    return sorted((path for path in parent_dir.rglob(STATE_FILE) if path.is_file()
+                   and not any(part.startswith('.') for part in path.relative_to(parent_dir).parts[:-1])),
+                  key=lambda path: natural_key(path.relative_to(parent_dir)))
 
 
 def load_date_groups_from_parent(parent_dir: Path) -> tuple[list[DateGroup], list[str]]:
@@ -95,6 +137,7 @@ def load_date_groups_from_parent(parent_dir: Path) -> tuple[list[DateGroup], lis
     grouped: dict[str, DateGroup] = {}
     errors: list[str] = []
     seen_state_files: set[Path] = set()
+    duplicate_entries = []
 
     for state_file in state_files:
         resolved_state_file = state_file.resolve()
@@ -102,7 +145,7 @@ def load_date_groups_from_parent(parent_dir: Path) -> tuple[list[DateGroup], lis
             continue
         seen_state_files.add(resolved_state_file)
         try:
-            batch = load_batch(state_file)
+            batch = load_batch(state_file, errors)
         except Exception as exc:
             errors.append(f"{state_file}: {exc}")
             continue
@@ -138,11 +181,15 @@ def load_date_groups_from_parent(parent_dir: Path) -> tuple[list[DateGroup], lis
                 source_stacks = [active_stack]
 
         for stack in source_stacks:
+            duplicate_entries.extend((invoice, f"{state_file.parent} / {invoice.filename}")
+                                     for invoice in stack.invoices)
             unique_invoices = [invoice for invoice in stack.invoices if invoice.invoice_id not in existing_invoice_keys]
             if stack.invoices and not unique_invoices:
                 continue
-            new_index = len(group.stacks) + 1
-            stack.index = new_index
+            new_index = stack.index
+            if any(existing.index == new_index for existing in group.stacks):
+                errors.append(f"叠号冲突，未合并：{state_file} / 第{new_index}叠；请核对目录，避免错配原文件夹。")
+                continue
             stack.invoices = unique_invoices
             for invoice in stack.invoices:
                 invoice.stack_index = new_index
@@ -167,9 +214,47 @@ def load_date_groups_from_parent(parent_dir: Path) -> tuple[list[DateGroup], lis
         if group.output_dir != batch.output_dir:
             group.output_dir = batch.output_dir
         if batch.active_stack_index is not None:
-            group.active_stack_index = min(batch.active_stack_index, len(group.stacks)) if group.stacks else None
+            group.active_stack_index = batch.active_stack_index if group.stacks else None
 
-    return sorted(grouped.values(), key=lambda item: item.date_str), errors
+    for group in grouped.values():
+        group.stacks.sort(key=lambda stack: stack.index)
+    errors.extend(duplicate_messages(duplicate_entries))
+    return sorted(grouped.values(), key=lambda item: natural_key(item.date_str)), errors
+
+
+def _validate_output_duplicates(batch: Batch, selected: list[Stack]) -> None:
+    entries = [(inv, f"{batch.date_str} 第{stack.index}叠 / {inv.filename}")
+               for stack in batch.stacks for inv in stack.invoices]
+    issues = missing_number_messages(entries) + duplicate_messages(entries)
+    if issues:
+        raise ValueError("发票检查未通过，未输出。请先处理票号缺失或重复发票：\n" + "\n".join(issues[:8]))
+    # A new session must also check earlier output in the chosen directory.
+    # The selected targets will be replaced, so their old snapshots are excluded.
+    targets = {(batch.output_dir / stack.folder_name(batch.date_str)).resolve() for stack in selected}
+    incoming = {inv.unique_key: f"{batch.date_str} 第{stack.index}叠 / {inv.filename}"
+                for stack in selected for inv in stack.invoices if inv.unique_key is not None}
+    if not incoming or not batch.output_dir.is_dir():
+        return
+    for state in discover_state_files(batch.output_dir):
+        relative = state.relative_to(batch.output_dir)
+        if state.parent.resolve() in targets or any(part.startswith('.') for part in relative.parts[:-1]):
+            continue
+        try:
+            existing = load_batch(state)
+            stacks = existing.stacks
+            active = existing.active_stack_index
+            if active is not None and any(s.index == active for s in stacks):
+                stacks = [s for s in stacks if s.index == active]
+            for stack in stacks:
+                for invoice in stack.invoices:
+                    issues.extend(missing_number_messages([(invoice, f"{state.parent} / {invoice.filename}")]))
+                    number = invoice.unique_key
+                    if number in incoming:
+                        issues.append(f"重复发票号码：{number}\n已有位置：{state.parent}\n新增位置：{incoming[number]}")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"无法检查已有输出 {state}，未输出：{exc}") from exc
+    if issues:
+        raise ValueError("已有发票重复或票号缺失，无法完成查重，未输出：\n" + "\n".join(issues[:8]))
 
 
 def _copy_source(source_path: Path, output_path: Path | None, destination: Path) -> None:
@@ -247,8 +332,9 @@ def materialize_selected_stacks(
     stack_indexes: set[int] | None = None,
     reimburser: str = "",
 ) -> list[dict]:
-    batch.output_dir.mkdir(parents=True, exist_ok=True)
     selected = [stack for stack in batch.stacks if stack_indexes is None or stack.index in stack_indexes]
+    _validate_output_duplicates(batch, selected)
+    batch.output_dir.mkdir(parents=True, exist_ok=True)
     prepared: list[tuple[Path, Path, dict]] = []
     replaced: list[tuple[Path, Path | None]] = []
     try:

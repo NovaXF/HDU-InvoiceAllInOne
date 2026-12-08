@@ -44,6 +44,7 @@ release/
 !assets/**/*.jpeg
 !assets/**/*.webp
 invoices.json
+.invoice-finance.json
 /output/
 /exports/
 /invoices/

@@ -117,11 +117,12 @@ def can_fit(stack: Stack, invoice: Invoice, max_count: int = MAX_COUNT, max_amou
     return stack.count < max_count and stack.total + invoice.amount <= max_amount + 1e-9
 
 
-def normalize_stack_indexes(stacks: list[Stack]) -> None:
+def normalize_stack_indexes(stacks: list[Stack], preserve_existing: bool = False) -> None:
     for idx, stack in enumerate(stacks, 1):
-        stack.index = idx
+        if not preserve_existing:
+            stack.index = idx
         for invoice in stack.invoices:
-            invoice.stack_index = idx
+            invoice.stack_index = stack.index
 
 
 def find_stack(stack_index: int, stacks: list[Stack]) -> Stack | None:

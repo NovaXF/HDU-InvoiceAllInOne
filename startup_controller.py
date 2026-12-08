@@ -39,8 +39,9 @@ class StartupController:
         screen = self.splash.screen()
         if screen is not None:
             geometry = screen.availableGeometry()
+            self.window.setMinimumSize(self.window.minimumSize().boundedTo(geometry.size()))
             self.window.move(geometry.center() - self.window.rect().center())
-        self.window.show()
+        self.window.showMaximized()
         self.splash.finish(self.window)
         # Check quietly after the main window appears; network I/O runs in QThread.
         QTimer.singleShot(1000, self.window._check_updates)

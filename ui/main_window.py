@@ -1,5 +1,4 @@
 import json
-import subprocess
 from html import escape
 from copy import deepcopy
 from functools import wraps
@@ -72,6 +71,8 @@ from core.stack_splitter import (
     validate_stacks,
 )
 from models.invoice import Batch, DateGroup, Invoice, OrderScreenshot
+from ui.finance_page import FinancePage
+from ui.file_navigation import reveal_file
 
 
 ICON_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
@@ -593,6 +594,9 @@ class ParseWorker(QThread):
             try:
                 parsed = extract_invoice_data(invoice.source_path)
                 error = None if parsed.amount is not None else "未能从 PDF 中识别价税合计金额"
+                if not (parsed.invoice_number or "").strip():
+                    from core.invoice_checks import MISSING_NUMBER_MESSAGE
+                    error = "；".join(filter(None, [error, MISSING_NUMBER_MESSAGE]))
                 self.result.emit(invoice.invoice_id, parsed, error)
             except Exception as e:
                 self.result.emit(invoice.invoice_id, None, str(e))
@@ -756,10 +760,11 @@ class StackTree(QTreeWidget):
 
     def update_frozen_header(self):
         if self.columnCount() >= 7:
-            remaining_width = self.viewport().width() - sum(self.columnWidth(i) for i in range(6))
+            last_column = self.header().logicalIndex(self.columnCount() - 1)
+            remaining_width = self.viewport().width() - sum(self.columnWidth(i) for i in range(self.columnCount()) if i != last_column)
             last_width = max(110, remaining_width)
-            if self.columnWidth(6) != last_width:
-                self.setColumnWidth(6, last_width)
+            if self.columnWidth(last_column) != last_width:
+                self.setColumnWidth(last_column, last_width)
         theme = getattr(self, "_theme", THEMES[DEFAULT_THEME_KEY])
         header_bg = _mix_color(QColor(theme["panel_alt"]), QColor(theme["border"]), 0.88).name()
         self.frozen_sequence_header.setStyleSheet(
@@ -1335,13 +1340,17 @@ class HistoryActionButton(QAbstractButton):
         self.setFocusPolicy(Qt.StrongFocus)
         self.set_theme(THEMES[DEFAULT_THEME_KEY])
 
+    def set_icon(self, filename: str):
+        self._svg_source = (ICON_DIR / filename).read_text(encoding="utf-8")
+        self.set_theme(self._theme)
+
     def set_theme(self, theme):
         self._theme = theme
         for renderer in self._renderers.values():
             renderer.deleteLater()
         self._renderers = {
             state: QSvgRenderer(QByteArray(self._svg_source.replace("#2563eb", theme[color]).encode("utf-8")), self)
-            for state, color in (("enabled", "accent"), ("disabled", "muted"))
+            for state, color in (("normal", "muted"), ("active", "accent"))
         }
         self.update()
 
@@ -1357,10 +1366,10 @@ class HistoryActionButton(QAbstractButton):
         theme = self._theme
         enabled = self.isEnabled()
         hovered = enabled and self.underMouse()
-        background = theme["field"] if not enabled else theme["panel"]
+        background = theme["field"]
         if hovered or self.isDown():
             background = theme["accent_soft"]
-        border = theme["accent"] if hovered or self.hasFocus() else theme["border"]
+        border = theme["border"]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(QPen(QColor(border), 1))
@@ -1368,7 +1377,11 @@ class HistoryActionButton(QAbstractButton):
         painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 12, 12)
         # Render SVG paths onto the widget's DPI-aware paint device, rather than
         # scaling a 20-pixel bitmap on high-density displays.
-        self._renderers["enabled" if enabled else "disabled"].render(painter, QRect(10, 10, 20, 20))
+        self._renderers["active" if hovered or self.isDown() else "normal"].render(painter, QRect(10, 10, 20, 20))
+        if enabled and self.hasFocus() and self.testAttribute(Qt.WA_KeyboardFocusChange):
+            painter.setPen(QPen(QColor(theme["muted"]), 1, Qt.DotLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(self.rect().adjusted(4, 4, -4, -4), 9, 9)
         painter.end()
 
 
@@ -1917,6 +1930,8 @@ class MainWindow(QMainWindow):
         self._parsing_screenshots = False
         self._update_worker = None
         self._update_release = None
+        self._stack_details_expanded = True
+        self._rebuilding_stack_tree = False
 
         self._build_ui()
         for button in self.findChildren(QPushButton):
@@ -1934,6 +1949,13 @@ class MainWindow(QMainWindow):
         self._apply_remark_settings()
         self._render_all()
         self._update_bind_hint()
+        self.finance_page.directory_loaded.connect(self._remember_finance_directory)
+        task = self.settings.get("finance_task", "received")
+        task_index = next((i for i, (key, _) in enumerate(self.finance_page.TASKS) if key == task), 0)
+        self.finance_page.tabs.setCurrentIndex(task_index)
+        self.finance_page.tabs.currentChanged.connect(self._remember_finance_task)
+        if self.settings.get("finance_directory"):
+            QTimer.singleShot(0, self._restore_finance_directory)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1958,11 +1980,13 @@ class MainWindow(QMainWindow):
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_invoice_page())
-        self.pages.addWidget(self._build_placeholder_page("财务分析"))
+        self.finance_page = FinancePage(self)
+        self.pages.addWidget(self.finance_page)
         self.pages.addWidget(self._build_help_page())
         self.pages.addWidget(self._build_settings_page())
         layout.addWidget(self.pages, 1)
-        self._switch_page(0)
+        index = self.settings.get("last_page", 0)
+        self._switch_page(index if type(index) is int and 0 <= index < self.pages.count() else 0)
 
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
@@ -2185,6 +2209,23 @@ class MainWindow(QMainWindow):
 
         sections = [
             (
+                "财务",
+                "财务分析、到账与归还",
+                "进入“财务分析”，打开包含人员目录或报销叠的根文件夹，递归读取 invoices.json。",
+                [
+                    "先选择“待学校打款 / 待归还 / 特殊待处理 / 全部记录”，再在左侧选择实际报销人，右侧勾选发票，底部核对本次操作金额。",
+                    "“全部记录”保留提交负责人、日期、叠层级，可以跨日期、多叠勾选统计。左侧选择“全部”可跨实际报销人处理。",
+                    "人员目录表示负责提交报销的人；实际报销人取自发票记录，可独立搜索，方便计算给谁转账。提交负责人可批量调整。",
+                    "搜索框左侧可选择自动、金额、文本、文件名、备注或发票号。自动模式中输入 48 或 48.00 可精确查找单张金额为 48 元的发票。点击“筛选”展开人员、日期、标签和状态等选项，再点击“应用筛选”。",
+                    "待学校打款页填写到账日期后标记已打款，待归还页填写归还日期后标记已归还；默认待归还仅显示学校已打款的费用，可在“筛选”中明确包含未到账费用来记录先行垫付。",
+                    "底部“更多操作”提供标签增删、修改记账日期、撤销标记、负责人调整及特殊处理备注；特殊待处理标签页集中列出需要补材料等发票。",
+                    "右上角“到账金额匹配”优先使用勾选范围，未勾选时使用当前任务、人员及筛选范围；整叠模式只搜索完整选中的叠，发票模式允许跨叠。找到组合后可选中返回，再手动记账。",
+                    "组合搜索完全在本地运行，最多展示 50 组、计算最多 10 秒。达到上限或取消时结果可能未列全，同金额的不同发票可产生多种精确匹配。",
+                    "财务记录自动保存在所选根目录的 .invoice-finance.json；备份时一并保留此文件，后续请打开同一根目录。原始分叠 JSON 不会被财务操作修改。",
+                    "底部更多操作中的“撤销上次财务修改”或财务页 Ctrl+Z 可撤销本次打开后的最近 30 次财务修改；刷新或重新打开后撤销历史清空。目录工具提供刷新、标签管理与导入提示，可核对重复、缺失金额及失联记录。",
+                ],
+            ),
+            (
                 "01",
                 "基础使用",
                 "选择输出路径并填写预约人；把 PDF 发票拖入“发票”，把 JPG / PNG 订单截图拖入“订单截图”。",
@@ -2215,6 +2256,8 @@ class MainWindow(QMainWindow):
                     "提示会标明发票号码和已有位置，可定位文件，或将新增的重复 PDF 移入回收站。",
                     "重复提示会直接弹出并临时置顶；关闭提示后，主窗口恢复正常显示。",
                     "金额未识别时仍会按已识别的号码查重；号码未识别时，左侧状态会提示“未识别发票号码，无法查重”。",
+                    "打开已有目录时也会检查重复票号并列出两处位置，已有文件不会自动删除。",
+                    "输出前会复查当前各叠及所选输出目录里的已有记录；发现重复票号会停止输出。未打开且不在输出目录中的其他目录不在检查范围内。",
                 ],
             ),
             (
@@ -2566,6 +2609,7 @@ class MainWindow(QMainWindow):
             self.lbl_update_status.setText("正在检查更新，请完成后再关闭窗口。")
             event.ignore()
             return
+        self.finance_page.shutdown()
         super().closeEvent(event)
 
     def _switch_page(self, index: int) -> None:
@@ -2580,6 +2624,30 @@ class MainWindow(QMainWindow):
                 button.setIcon(self._icon(self.nav_icon_files[button_index], active))
             button.style().unpolish(button)
             button.style().polish(button)
+        if self.settings.get("last_page") != index:
+            self.settings["last_page"] = index
+            self._save_settings()
+
+    def _remember_finance_directory(self, directory: str) -> None:
+        if self.settings.get("finance_directory") != directory:
+            self.settings["finance_directory"] = directory
+            self._save_settings()
+
+    def _remember_finance_task(self, index: int) -> None:
+        task = self.finance_page.TASKS[index][0]
+        if self.settings.get("finance_task") != task:
+            self.settings["finance_task"] = task
+            self._save_settings()
+
+    def _restore_finance_directory(self) -> None:
+        directory = self.settings.get("finance_directory")
+        if not isinstance(directory, str) or not directory:
+            return
+        root = Path(directory)
+        if root.is_dir():
+            self.finance_page.load_directory(root)
+        else:
+            self.finance_page.notice.setText(f"上次的财务目录已移动或不存在，请重新选择：{root}")
 
     def _install_shortcuts(self) -> None:
         self._delete_shortcuts = []
@@ -2628,6 +2696,9 @@ class MainWindow(QMainWindow):
         if isinstance(focused, QLineEdit):
             focused.undo()
             return
+        if self.pages.currentWidget() is self.finance_page:
+            self.finance_page.undo()
+            return
         if self._workspace_busy() or not self._undo_history:
             return
         entry = self._undo_history.pop()
@@ -2638,6 +2709,8 @@ class MainWindow(QMainWindow):
         focused = self.focusWidget()
         if isinstance(focused, QLineEdit):
             focused.redo()
+            return
+        if self.pages.currentWidget() is self.finance_page:
             return
         if self._workspace_busy() or not self._redo_history:
             return
@@ -2819,12 +2892,20 @@ class MainWindow(QMainWindow):
         vbox.addLayout(top)
 
         tools = QHBoxLayout()
-        tools.addWidget(QLabel("日期:"))
+        tools.setSpacing(10)
+        self.stack_date_label = QLabel("日期:")
+        self.stack_date_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        tools.addWidget(self.stack_date_label)
         self.date_edit = QDateEdit(QDate.currentDate())
         self.date_edit.setDisplayFormat("yyyy年MM月dd日")
         self.date_edit.setCalendarPopup(True)
         self._set_date_edit_width()
         tools.addWidget(self.date_edit)
+        tools.addStretch()
+        self.btn_toggle_stack_details = HistoryActionButton("chevrons-down-up.svg", "收起发票明细")
+        self.btn_toggle_stack_details.setToolTip("收起发票明细，只显示日期和每叠张数、金额")
+        self.btn_toggle_stack_details.clicked.connect(self._toggle_stack_details)
+        tools.addWidget(self.btn_toggle_stack_details)
         self.btn_add_stack = QPushButton("新建空叠")
         self.btn_add_stack.setObjectName("PrimaryButton")
         self.btn_add_stack.setFixedHeight(36)
@@ -2845,7 +2926,9 @@ class MainWindow(QMainWindow):
             self.tree.header().setSectionResizeMode(column, QHeaderView.Interactive)
             self.tree.setColumnWidth(column, width)
         self.tree.header().setSectionResizeMode(0, QHeaderView.Fixed)
-        self.tree.header().setSectionResizeMode(6, QHeaderView.Fixed)
+        self.tree.header().moveSection(self.tree.header().visualIndex(6), 4)
+        self.tree.setColumnWidth(6, 110)
+        self.tree.header().setSectionResizeMode(5, QHeaderView.Fixed)
         self.tree.setAlternatingRowColors(True)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setToolTip("Ctrl 多选 / Shift 连选；拖动所选发票一起换叠或返回左侧。")
@@ -2858,6 +2941,8 @@ class MainWindow(QMainWindow):
         self.tree.screenshot_dropped.connect(self._handle_screenshot_drop)
         self.tree.currentItemChanged.connect(self._update_bind_hint)
         self.tree.itemClicked.connect(self._on_tree_item_clicked)
+        self.tree.itemExpanded.connect(self._update_stack_details_button)
+        self.tree.itemCollapsed.connect(self._update_stack_details_button)
         vbox.addWidget(self.tree)
         return frame
 
@@ -2876,6 +2961,7 @@ class MainWindow(QMainWindow):
         self.version_panel.set_theme(theme)
         self.btn_undo.set_theme(theme)
         self.btn_redo.set_theme(theme)
+        self.btn_toggle_stack_details.set_theme(theme)
         if hasattr(self, "brand_logo"):
             self.brand_logo.setPixmap(_themed_svg_pixmap("logo.svg", QColor(theme["accent"]), 44))
         if hasattr(self, "tree"):
@@ -2958,6 +3044,7 @@ class MainWindow(QMainWindow):
         on_secondary = _text_on_fill(secondary)
         counter_line = _mix_color(QColor(counter), QColor(surface), 0.18).name()
         counter_bg = _mix_color(QColor(surface), QColor(counter_line), 0.10).name()
+        filter_arrow = (ICON_DIR / "chevron-down.svg").as_posix()
         table_radius = "6px"
         return f"""
             QMainWindow {{
@@ -2973,6 +3060,56 @@ class MainWindow(QMainWindow):
                 selection-color: {selected_text};
             }}
             QMessageBox {{ background: {surface}; color: {text}; }}
+            QDialog#FinanceDialog, QInputDialog {{ background: {surface}; color: {text}; }}
+            QDialog#FinanceDialog QTextEdit {{
+                background: {field}; color: {text}; border: 1px solid {border};
+                border-radius: 8px; padding: 8px;
+                selection-background-color: {primary_soft}; selection-color: {selected_text};
+            }}
+            QCheckBox {{ spacing: 8px; }}
+            QCheckBox::indicator {{ width: 16px; height: 16px; }}
+            QFrame#FinanceFilters {{
+                background: {surface_alt}; border: 1px solid {border}; border-radius: 12px;
+            }}
+            QLabel#FinanceFilterLabel {{ color: {muted}; font-size: 12px; }}
+            QPushButton#FinanceFilterToggle {{
+                background: {surface}; color: {text};
+            }}
+            QPushButton#FinanceFilterToggle:hover, QPushButton#FinanceFilterToggle:checked {{
+                background: {primary_soft}; border-color: {border}; color: {primary};
+            }}
+            QTabBar#FinanceTasks::tab {{
+                background: transparent; color: {muted};
+                border: none; border-bottom: 3px solid transparent;
+                padding: 12px 20px; margin-right: 8px;
+                font-size: 14px; font-weight: 700;
+            }}
+            QTabBar#FinanceTasks::tab:hover {{
+                color: {primary}; background: {surface_hover};
+            }}
+            QTabBar#FinanceTasks::tab:selected {{
+                color: {primary}; border-bottom-color: {primary};
+                background: transparent;
+            }}
+            QTabBar#FinanceTasks::tab:disabled {{ color: {muted}; }}
+            QSplitter#FinanceSplit::handle {{ background: transparent; width: 12px; }}
+            QTreeWidget#FinanceRecipients {{ border: none; background: transparent; }}
+            QTreeWidget#FinanceRecipients::item {{ padding: 10px 4px; }}
+            QTreeWidget#FinanceRecipients::item:selected {{
+                background: {primary_soft}; color: {selected_text};
+            }}
+            QMenu {{
+                background: {surface}; color: {text}; border: 1px solid {border};
+                padding: 6px; border-radius: 8px;
+            }}
+            QMenu::item {{ padding: 8px 20px; border-radius: 4px; }}
+            QMenu::item:selected {{ background: {primary_soft}; color: {selected_text}; }}
+            QMenu::item:disabled {{ color: {muted}; }}
+            QMenu::separator {{ height: 1px; background: {border}; margin: 4px 8px; }}
+            QWidget#FinancePage QPushButton:disabled,
+            QDialog#FinanceDialog QPushButton:disabled {{
+                color: {muted}; background: {field}; border-color: {border};
+            }}
             QMessageBox QLabel {{ background: transparent; color: {text}; }}
             QMessageBox QPushButton {{
                 background: {surface_alt}; color: {text};
@@ -3244,6 +3381,28 @@ class MainWindow(QMainWindow):
                 width: 0;
                 height: 0;
             }}
+            QComboBox#FinanceFilterField {{
+                background: {surface};
+                border-radius: 8px;
+                min-height: 32px;
+                padding: 0 28px 0 9px;
+                font-weight: 500;
+            }}
+            QComboBox#FinanceFilterField[searchField="true"] {{ combobox-popup: 0; }}
+            QComboBox#FinanceFilterField:hover, QComboBox#FinanceFilterField:focus {{
+                border-color: {primary};
+            }}
+            QComboBox#FinanceFilterField::drop-down {{
+                width: 27px;
+                background: transparent;
+                border: none;
+            }}
+            QComboBox#FinanceFilterField::down-arrow {{
+                image: url("{filter_arrow}");
+                border: none;
+                width: 12px;
+                height: 8px;
+            }}
             QComboBox QAbstractItemView {{
                 background: {surface};
                 color: {text};
@@ -3268,6 +3427,14 @@ class MainWindow(QMainWindow):
             QComboBox QAbstractItemView::item:selected {{
                 background: {primary_soft};
                 color: {selected_text};
+            }}
+            QListView#FinanceSearchChoices {{
+                border-radius: 9px;
+            }}
+            QListView#FinanceSearchChoices::item {{
+                border: 0;
+                border-radius: 5px;
+                padding: 0 9px;
             }}
             QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus {{
                 border-color: {border};
@@ -3773,6 +3940,11 @@ class MainWindow(QMainWindow):
         self._finish_import_history()
         self._render_all()
         self._update_bind_hint()
+        from core.invoice_checks import missing_number_messages
+        issues = missing_number_messages([(inv, inv.filename) for inv in self.invoices])
+        if issues:
+            QMessageBox.warning(self, "发票号码缺失，禁止输出",
+                                f"有 {len(issues)} 张发票未识别出票号，无法完成查重。\n\n" + "\n".join(issues[:8]))
 
     def _on_screenshot_parse_done(self):
         self.screenshot_progress.setVisible(False)
@@ -3801,7 +3973,7 @@ class MainWindow(QMainWindow):
     def _render_all(self):
         if self.date_groups:
             for group in self.date_groups:
-                normalize_stack_indexes(group.stacks)
+                normalize_stack_indexes(group.stacks, preserve_existing=bool(group.source_state_files))
         else:
             normalize_stack_indexes(self.stacks)
         sync_screenshot_stack_indexes(self.invoices, self.screenshots)
@@ -3850,7 +4022,7 @@ class MainWindow(QMainWindow):
             if inv.amount is None:
                 status = inv.error or "未识别"
             elif inv.unique_key is None:
-                status = "未识别发票号码，无法查重"
+                status = "未识别发票号码，禁止输出"
             elif inv.matched_screenshot_id:
                 status = "已匹配截图"
             st_item = QTableWidgetItem(status)
@@ -4022,11 +4194,12 @@ class MainWindow(QMainWindow):
         iterator = QTreeWidgetItemIterator(tree)
         while iterator.value():
             item = iterator.value()
-            if item.childCount():
+            if item.childCount() or (item_key(item) and item_key(item)[0] == self.STACK_ITEM):
                 expanded[item_key(item)] = item.isExpanded()
             iterator += 1
 
         tree.setUpdatesEnabled(False)
+        self._rebuilding_stack_tree = True
         try:
             self._populate_tree()
             iterator = QTreeWidgetItemIterator(tree)
@@ -4044,7 +4217,56 @@ class MainWindow(QMainWindow):
             tree.horizontalScrollBar().setValue(horizontal)
             tree.verticalScrollBar().setValue(vertical)
         finally:
+            self._rebuilding_stack_tree = False
             tree.setUpdatesEnabled(True)
+        self._update_stack_details_button()
+
+    def _stack_tree_items(self):
+        iterator = QTreeWidgetItemIterator(self.tree)
+        while iterator.value():
+            item = iterator.value()
+            payload = item.data(0, Qt.UserRole)
+            if isinstance(payload, tuple) and payload[0] == self.STACK_ITEM:
+                yield item
+            iterator += 1
+
+    def _update_stack_details_button(self, *_):
+        if self._rebuilding_stack_tree:
+            return
+        stacks = list(self._stack_tree_items())
+        populated = [item for item in stacks if item.childCount()]
+        if populated:
+            self._stack_details_expanded = any(item.isExpanded() for item in populated)
+        action = "collapse" if self._stack_details_expanded else "expand"
+        button = self.btn_toggle_stack_details
+        button.setEnabled(bool(stacks))
+        if button.property("nextAction") != action:
+            button.setProperty("nextAction", action)
+            button.set_icon("chevrons-down-up.svg" if action == "collapse" else "chevrons-up-down.svg")
+        title = "收起发票明细" if action == "collapse" else "展开全部发票明细"
+        button.setAccessibleName(title)
+        button.setToolTip(title + ("，只显示日期和每叠张数、金额" if action == "collapse" else ""))
+
+    def _toggle_stack_details(self):
+        expand = not self._stack_details_expanded
+        vertical = self.tree.verticalScrollBar().value()
+        self._rebuilding_stack_tree = True
+        self.tree.setUpdatesEnabled(False)
+        try:
+            for i in range(self.tree.topLevelItemCount()):
+                item = self.tree.topLevelItem(i)
+                payload = item.data(0, Qt.UserRole)
+                if isinstance(payload, tuple) and payload[0] == self.DATE_ITEM:
+                    item.setExpanded(True)
+            for item in self._stack_tree_items():
+                item.setExpanded(expand)
+            self._stack_details_expanded = expand
+            self.tree.doItemsLayout()
+            self.tree.verticalScrollBar().setValue(vertical)
+        finally:
+            self.tree.setUpdatesEnabled(True)
+            self._rebuilding_stack_tree = False
+        self._update_stack_details_button()
 
     def _populate_tree(self):
         self.tree.clear()
@@ -4105,7 +4327,7 @@ class MainWindow(QMainWindow):
                     stack_item.setText(0, f"{label}        {stack.count} 张发票        ¥{stack.total:.2f}")
                     stack_item.setFont(0, bold)
                     stack_item.setForeground(0, warning_color if stack.index in issues else (secondary_color if stack.count else muted_color))
-                    stack_item.setExpanded(True)
+                    stack_item.setExpanded(self._stack_details_expanded)
                     for i, inv in enumerate(stack.invoices, 1):
                         child = QTreeWidgetItem(stack_item)
                         child.setData(0, Qt.UserRole, (self.INVOICE_ITEM, inv.invoice_id))
@@ -4114,14 +4336,17 @@ class MainWindow(QMainWindow):
                         child.setBackground(0, sequence_bg)
                         child.setForeground(0, sequence_fg)
                         sequence_width = max(sequence_width, self.fontMetrics().horizontalAdvance(str(i)) + 18)
-                        invoice_name = Path(inv.source_path).name
+                        invoice_name = inv.filename
                         child.setText(1, invoice_name)
                         screenshot = screenshot_map.get(inv.invoice_id)
                         if screenshot is None and inv.matched_screenshot_id:
                             screenshot = screenshot_by_id.get(inv.matched_screenshot_id)
-                        screenshot_name = Path(screenshot.source_path).name if screenshot is not None else ""
+                        screenshot_name = screenshot.filename if screenshot is not None else ""
                         child.setToolTip(1, invoice_name)
-                        child.setText(2, inv.invoice_number or "")
+                        child.setText(2, inv.invoice_number if inv.unique_key else "票号缺失，禁止输出")
+                        if inv.unique_key is None:
+                            child.setForeground(2, warning_color)
+                            child.setIcon(2, warning_icon)
                         child.setText(3, f"{inv.amount:.2f}" if inv.amount is not None else "-")
                         child.setText(4, screenshot_name)
                         child.setToolTip(4, screenshot_name)
@@ -4152,7 +4377,7 @@ class MainWindow(QMainWindow):
                 stack_item.setText(0, f"{label}        {stack.count} 张发票        ¥{stack.total:.2f}")
                 stack_item.setFont(0, bold)
                 stack_item.setForeground(0, warning_color if stack.index in issues else (secondary_color if stack.count else muted_color))
-                stack_item.setExpanded(True)
+                stack_item.setExpanded(self._stack_details_expanded)
                 for i, inv in enumerate(stack.invoices, 1):
                     child = QTreeWidgetItem(stack_item)
                     child.setData(0, Qt.UserRole, (self.INVOICE_ITEM, inv.invoice_id))
@@ -4161,14 +4386,17 @@ class MainWindow(QMainWindow):
                     child.setBackground(0, sequence_bg)
                     child.setForeground(0, sequence_fg)
                     sequence_width = max(sequence_width, self.fontMetrics().horizontalAdvance(str(i)) + 18)
-                    invoice_name = Path(inv.source_path).name
+                    invoice_name = inv.filename
                     child.setText(1, invoice_name)
                     screenshot = screenshot_map.get(inv.invoice_id)
                     if screenshot is None and inv.matched_screenshot_id:
                         screenshot = screenshot_by_id.get(inv.matched_screenshot_id)
-                    screenshot_name = Path(screenshot.source_path).name if screenshot is not None else ""
+                    screenshot_name = screenshot.filename if screenshot is not None else ""
                     child.setToolTip(1, invoice_name)
-                    child.setText(2, inv.invoice_number or "")
+                    child.setText(2, inv.invoice_number if inv.unique_key else "票号缺失，禁止输出")
+                    if inv.unique_key is None:
+                        child.setForeground(2, warning_color)
+                        child.setIcon(2, warning_icon)
                     child.setText(3, f"{inv.amount:.2f}" if inv.amount is not None else "-")
                     child.setText(4, screenshot_name)
                     child.setToolTip(4, screenshot_name)
@@ -4270,11 +4498,11 @@ class MainWindow(QMainWindow):
             return
         self.date_edit.setDate(QDate.fromString(date_str, "yyyy年MM月dd日"))
         group = self._ensure_current_date_group()
-        normalize_stack_indexes(group.stacks)
+        normalize_stack_indexes(group.stacks, preserve_existing=bool(group.source_state_files))
         for invoice in candidates:
             target = next((stack for stack in group.stacks if can_fit(stack, invoice, max_count, max_amount)), None)
             if target is None:
-                target = Stack(index=len(group.stacks) + 1)
+                target = Stack(index=max((s.index for s in group.stacks), default=0) + 1)
                 group.stacks.append(target)
             assign_invoice_to_stack(invoice, target)
         self.stacks = group.stacks
@@ -4284,8 +4512,6 @@ class MainWindow(QMainWindow):
         sync_screenshot_stack_indexes(self.invoices, self.screenshots)
         self._render_all()
         self._update_bind_hint()
-        self.tree.expandAll()
-        self._select_stack_item(date_str, candidates[-1].stack_index)
         if oversized:
             QMessageBox.information(self, "部分发票未分叠", f"{len(oversized)} 张发票的单张金额超过每叠上限 ¥{max_amount:.2f}，已保留在左侧列表。")
 
@@ -4377,7 +4603,6 @@ class MainWindow(QMainWindow):
         sync_screenshot_stack_indexes(self.invoices, self.screenshots)
         self._render_all()
         self._update_bind_hint()
-        self.tree.expandAll()
 
     def _apply_current_remark_to_invoices(self, invoices: list[Invoice]) -> None:
         remark = self.combo_remark.currentText().strip()
@@ -4405,7 +4630,7 @@ class MainWindow(QMainWindow):
         stacks_are_already_grouped = any(self.stacks is item.stacks for item in self.date_groups)
         if self.stacks and not stacks_are_already_grouped:
             normalize_stack_indexes(self.stacks)
-            next_index = len(group.stacks) + 1
+            next_index = max((s.index for s in group.stacks), default=0) + 1
             for stack in self.stacks:
                 if any(stack is existing for item in self.date_groups for existing in item.stacks):
                     continue
@@ -4472,18 +4697,6 @@ class MainWindow(QMainWindow):
                 return parent_payload[1]
         return None
 
-    def _select_stack_item(self, date_str: str, stack_index: int) -> None:
-        target_payload = (self.STACK_ITEM, date_str, stack_index)
-        for i in range(self.tree.topLevelItemCount()):
-            date_item = self.tree.topLevelItem(i)
-            date_item.setExpanded(True)
-            for j in range(date_item.childCount()):
-                stack_item = date_item.child(j)
-                if stack_item.data(0, Qt.UserRole) == target_payload:
-                    self.tree.setCurrentItem(stack_item)
-                    self.tree.scrollToItem(stack_item)
-                    return
-
     def _find_duplicate_invoice(self, candidate: Invoice) -> Invoice | None:
         if candidate.unique_key is None:
             return None
@@ -4495,11 +4708,10 @@ class MainWindow(QMainWindow):
         return None
 
     def _open_in_explorer(self, path: Path) -> None:
-        target = path.resolve()
-        if not target.exists():
-            QMessageBox.warning(self, "文件不存在", str(path))
-            return
-        subprocess.run(["explorer", "/select,", str(target)], check=False)
+        try:
+            reveal_file(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "无法定位文件", str(exc))
 
     def _show_duplicate_invoice_dialog(self, imported: Invoice, duplicate: Invoice) -> None:
         duplicate_date = self._invoice_date(duplicate.invoice_id)
@@ -4659,15 +4871,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", f"{date_str} 已锁定，请先解锁后再新建空叠。")
             return
 
-        normalize_stack_indexes(group.stacks)
-        stack = Stack(index=len(group.stacks) + 1)
+        normalize_stack_indexes(group.stacks, preserve_existing=bool(group.source_state_files))
+        stack = Stack(index=max((s.index for s in group.stacks), default=0) + 1)
         group.stacks.append(stack)
         self.stacks = group.stacks
         self.mode = "workspace"
         self._render_all()
         self._update_bind_hint()
-        self.tree.expandAll()
-        self._select_stack_item(date_str, stack.index)
 
     @workspace_edit("删除空叠")
     def _remove_empty_stacks(self):
@@ -4735,7 +4945,7 @@ class MainWindow(QMainWindow):
         )
         QMessageBox.information(self, "已打开", f"已按日期分组载入 {len(self.date_groups)} 个日期。")
         if errors:
-            QMessageBox.warning(self, "部分文件未能打开", "\n".join(errors[:8]))
+            QMessageBox.warning(self, "载入检查提示", "已有文件不会自动删除。检测到重复票、票号缺失或读取问题：\n\n" + "\n".join(errors[:8]))
         self._reset_workspace_history()
 
     def _stack_snapshot(self, stack: Stack, screenshots: list[OrderScreenshot]) -> dict:
@@ -4877,6 +5087,16 @@ class MainWindow(QMainWindow):
             )
 
     def _save_output(self):
+        from core.invoice_checks import duplicate_messages, missing_number_messages
+        entries = ([(inv, f"{group.date_str} 第{stack.index}叠 / {inv.filename}")
+                    for group in self.date_groups for stack in group.stacks for inv in stack.invoices]
+                   if self.date_groups else
+                   [(inv, f"第{stack.index}叠 / {inv.filename}")
+                    for stack in self.stacks for inv in stack.invoices])
+        issues = missing_number_messages(entries) + duplicate_messages(entries)
+        if issues:
+            QMessageBox.warning(self, "发票检查未通过，无法输出", "请先处理票号缺失或重复项，再保存输出：\n" + "\n".join(issues[:8]))
+            return
         output_dir = Path(self.edit_output.text().strip())
         if not output_dir.is_dir():
             QMessageBox.warning(self, "错误", "输出路径不存在，请重新选择。")

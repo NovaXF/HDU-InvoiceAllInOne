@@ -28,6 +28,25 @@ class TestWindow(MainWindow):
 
 
 class StackWorkflowTests(unittest.TestCase):
+    def test_missing_number_warns_after_parse_and_blocks_save(self):
+        invoice = self.add_invoices([17.2])[0]
+        worker = ParseWorker([invoice])
+        worker.result.connect(self.window._on_result)
+        with patch("ui.main_window.extract_invoice_data", return_value=InvoiceParseResult(17.2)):
+            worker.run()
+        self.assertIn("禁止输出", invoice.error)
+        with patch("ui.main_window.QMessageBox.warning") as warning:
+            self.window._on_parse_done()
+        self.assertIn("发票号码缺失", warning.call_args.args[1])
+        self.window._split_left_invoices_into_stacks()
+        child = self.window.tree.topLevelItem(0).child(0).child(0)
+        self.assertEqual(child.text(2), "票号缺失，禁止输出")
+        with patch("ui.main_window.QMessageBox.warning") as warning, \
+                patch("ui.main_window.materialize_selected_stacks") as write:
+            self.window._save_output()
+        write.assert_not_called()
+        self.assertIn("未识别发票号码", warning.call_args.args[2])
+
     def test_save_summary_displays_backup_cleanup_failure(self):
         warning = "新内容已保存，但旧备份未能清理：example.backup-123"
         result = {"stack_index": 1, "count": 1, "screenshot_count": 0,
@@ -54,6 +73,111 @@ class StackWorkflowTests(unittest.TestCase):
         invoices = [Invoice(Path(f"{i}.pdf"), amount=amount) for i, amount in enumerate(amounts)]
         self.window.invoices.extend(invoices)
         return invoices
+
+    def test_add_empty_stack_preserves_collapsed_stacks_scroll_and_selection(self):
+        invoices = self.add_invoices([10] * 24)
+        day = self.window.date_edit.date().toString("yyyy年MM月dd日")
+        group = DateGroup(day, Path("unused"), [Stack(i + 1, [invoice])
+                                               for i, invoice in enumerate(invoices)], locked=False)
+        self.window.date_groups = [group]
+        self.window.mode = "workspace"
+        self.window._render_all()
+        date_item = self.window.tree.topLevelItem(0)
+        for i in range(date_item.childCount()):
+            date_item.child(i).setExpanded(False)
+        self.window.tree.setCurrentItem(date_item.child(12))
+        self.window.tree.setFixedHeight(240)
+        self.app.processEvents()
+        scrollbar = self.window.tree.verticalScrollBar()
+        self.assertGreater(scrollbar.maximum(), 0)
+        scrollbar.setValue(scrollbar.maximum() // 2)
+        previous_scroll = scrollbar.value()
+        previous_selection = self.window.tree.currentItem().data(0, Qt.UserRole)
+        self.window._add_empty_stack()
+        self.app.processEvents()
+        date_item = self.window.tree.topLevelItem(0)
+        self.assertEqual(date_item.childCount(), 25)
+        self.assertTrue(all(not date_item.child(i).isExpanded() for i in range(24)))
+        self.assertEqual(scrollbar.value(), previous_scroll)
+        self.assertEqual(self.window.tree.currentItem().data(0, Qt.UserRole), previous_selection)
+
+    def test_add_empty_stack_does_not_expand_collapsed_dates(self):
+        day = self.window.date_edit.date().toString("yyyy年MM月dd日")
+        self.window.date_groups = [DateGroup(day, Path("unused"), [Stack(1)], locked=False)]
+        self.window.mode = "workspace"
+        self.window._render_all()
+        self.window.tree.topLevelItem(0).setExpanded(False)
+        self.window._add_empty_stack()
+        self.app.processEvents()
+        self.assertFalse(self.window.tree.topLevelItem(0).isExpanded())
+        self.assertEqual(len(self.window.date_groups[0].stacks), 2)
+
+    def test_loaded_stack_numbers_survive_render_and_new_empty_stack(self):
+        day = self.window.date_edit.date().toString("yyyy年MM月dd日")
+        invoices = self.add_invoices([20, 90, 100])
+        for index, invoice in zip((2, 9, 10), invoices):
+            invoice.display_name = f"local-{index}.pdf"
+        group = DateGroup(day, Path("unused"), [Stack(i, [inv]) for i, inv in zip((2, 9, 10), invoices)],
+                          source_state_files=[Path("loaded/invoices.json")], locked=False)
+        self.window.date_groups = [group]
+        self.window.mode = "workspace"
+        self.window._render_all()
+        date_item = self.window.tree.topLevelItem(0)
+        self.assertEqual([date_item.child(i).data(0, Qt.UserRole)[2] for i in range(3)], [2, 9, 10])
+        self.assertEqual(date_item.child(1).child(0).text(1), "local-9.pdf")
+        self.window._add_empty_stack()
+        self.assertEqual([s.index for s in group.stacks], [2, 9, 10, 11])
+        self.assertEqual([inv.stack_index for inv in invoices], [2, 9, 10])
+
+    def test_stack_toggle_shows_date_and_stack_summaries_then_expands_details(self):
+        invoices = self.add_invoices([10, 20])
+        day = self.window.date_edit.date().toString("yyyy年MM月dd日")
+        self.window.date_groups = [DateGroup(day, Path("unused"), [Stack(1, [invoices[0]]), Stack(2, [invoices[1]])], locked=False),
+                                   DateGroup("2025年01月01日", Path("unused"), [Stack(1)], locked=True)]
+        self.window.mode = "workspace"
+        self.window._render_all()
+        self.window.tree.topLevelItem(1).setExpanded(False)
+        button = self.window.btn_toggle_stack_details
+        QTest.mouseClick(button, Qt.LeftButton)
+        self.assertEqual(button.accessibleName(), "展开全部发票明细")
+        for i in range(self.window.tree.topLevelItemCount()):
+            date_item = self.window.tree.topLevelItem(i)
+            self.assertTrue(date_item.isExpanded())
+            self.assertTrue(all(not date_item.child(j).isExpanded() for j in range(date_item.childCount())))
+        self.assertIn("1 张发票", self.window.tree.topLevelItem(0).child(0).text(0))
+        self.window._add_empty_stack()
+        self.assertTrue(all(not item.isExpanded() for item in self.window._stack_tree_items()))
+        QTest.mouseClick(button, Qt.LeftButton)
+        self.assertTrue(all(item.isExpanded() for item in self.window._stack_tree_items()))
+        self.assertEqual(button.accessibleName(), "收起发票明细")
+
+    def test_assign_and_auto_split_do_not_expand_existing_or_new_stack_details(self):
+        invoice = self.add_invoices([10])[0]
+        day = self.window.date_edit.date().toString("yyyy年MM月dd日")
+        self.window.date_groups = [DateGroup(day, Path("unused"), [Stack(1, [invoice])], locked=False)]
+        self.window.mode = "workspace"
+        self.window._render_all()
+        self.window._toggle_stack_details()
+        new_invoice = self.add_invoices([20])[0]
+        self.window._assign_invoices_to_stack([new_invoice.invoice_id], 1, day)
+        self.assertTrue(all(not item.isExpanded() for item in self.window._stack_tree_items()))
+        self.window.tree.topLevelItem(0).setExpanded(False)
+        self.add_invoices([30])
+        self.window.spin_max_count.setValue(2)
+        self.window._split_left_invoices_into_stacks()
+        self.assertEqual(len(self.window.date_groups[0].stacks), 2)
+        self.assertFalse(self.window.tree.topLevelItem(0).isExpanded())
+        self.assertTrue(all(not item.isExpanded() for item in self.window._stack_tree_items()))
+
+    def test_stack_date_control_stays_beside_label_and_toggle_precedes_add(self):
+        self.app.processEvents()
+        label = self.window.stack_date_label
+        date = self.window.date_edit
+        toggle = self.window.btn_toggle_stack_details
+        add = self.window.btn_add_stack
+        self.assertLessEqual(date.x() - (label.x() + label.width()), 12)
+        self.assertLess(toggle.x(), add.x())
+        self.assertLessEqual(add.x() - (toggle.x() + toggle.width()), 12)
 
     def assert_unique_assignments(self):
         stacks = [stack for group in self.window.date_groups for stack in group.stacks]
@@ -236,6 +360,19 @@ class StackWorkflowTests(unittest.TestCase):
         renamed.invoice_code = "different-code"
         self.assertIs(self.window._find_duplicate_invoice(renamed), existing)
         self.assertEqual(Invoice.from_dict(existing.to_dict()).unique_key, existing.unique_key)
+
+    def test_save_blocks_duplicate_numbers_across_loaded_dates(self):
+        first = Invoice(Path("first.pdf"), amount=10, invoice_number="12345678")
+        second = Invoice(Path("second.pdf"), amount=10, invoice_number="12345678")
+        self.window.date_groups = [DateGroup(day, Path("unused"), [Stack(1, [inv])])
+                                   for day, inv in (("2026年10月20日", first), ("2026年10月26日", second))]
+        with patch("ui.main_window.QMessageBox.warning") as warning, \
+             patch("ui.main_window.materialize_selected_stacks") as write:
+            self.window._save_output()
+        write.assert_not_called()
+        self.assertIn("发票检查未通过", warning.call_args.args[1])
+        self.assertIn("2026年10月20日", warning.call_args.args[2])
+        self.assertIn("2026年10月26日", warning.call_args.args[2])
 
     def test_bulk_results_remain_attached_to_invoice_after_duplicates_removed(self):
         existing = self.add_invoices([16])[0]
