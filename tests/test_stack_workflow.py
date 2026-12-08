@@ -691,6 +691,41 @@ class StackWorkflowTests(unittest.TestCase):
         self.window._on_update_finished()
         self.assertTrue(self.window.btn_check_updates.isEnabled())
 
+    def test_portable_update_downloads_on_worker_and_requires_restart_confirmation(self):
+        self.window._switch_page(3)
+        release = Release("v9.0.0", "", "", {"digest": "sha256:" + "a" * 64})
+        source = Path("new-Portable.exe")
+
+        def download(_release, _repo, progress, *, cancelled):
+            self.assertFalse(cancelled())
+            progress(42)
+            progress(100)
+            return source
+
+        with patch.object(self.window, "_portable_update_available", return_value=True), \
+                patch("ui.main_window.check_latest_release", return_value=release) as check, \
+                patch("ui.main_window.download_release", side_effect=download), \
+                patch("ui.main_window.prepare_update", return_value=Path("plan.json")) as prepare, \
+                patch("ui.main_window.launch_helper") as launch:
+            self.window._on_update_checked(release)
+            self.window.btn_install_update.click()
+            worker = self.window._update_worker
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+            self.assertTrue(check.call_args.kwargs["include_asset"])
+            self.assertEqual(self.window.update_progress.value(), 100)
+            self.assertEqual(self.window.btn_install_update.text(), "重启并安装")
+            launch.assert_not_called()
+
+            with patch.object(ThemedMessageBox, "question", return_value=QMessageBox.No):
+                self.window.btn_install_update.click()
+            prepare.assert_not_called()
+            with patch.object(ThemedMessageBox, "question", return_value=QMessageBox.Yes):
+                self.window.btn_install_update.click()
+            self.assertEqual(prepare.call_args.kwargs["expected_sha256"], "a" * 64)
+            launch.assert_called_once_with(source, Path("plan.json"))
+            self.assertFalse(self.window.isVisible())
+
     def test_startup_schedules_background_check_without_opening_settings(self):
         from startup_controller import StartupController
         from unittest.mock import Mock

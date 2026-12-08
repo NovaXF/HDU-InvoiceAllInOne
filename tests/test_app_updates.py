@@ -2,7 +2,9 @@ import hashlib
 import io
 import json
 import shutil
+import tempfile
 import unittest
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
@@ -51,6 +53,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_no_installer_for_unverified_or_foreign_asset(self):
         for change in ({"digest": None}, {"browser_download_url": "https://example.com/HDU-Setup.exe"},
+                       {"browser_download_url": "https://github.com/test/app/releases/download/v1.0.0/HDU-Portable.exe"},
                        {"name": "../HDU-Portable.exe"}, {"name": "HDU-Setup.exe"}, {"name": "portable.exe"}):
             data = self.release_data()
             data["assets"][0].update(change)
@@ -63,6 +66,18 @@ class UpdateTests(unittest.TestCase):
         with patch("core.app_updates.urlopen", return_value=Response(b"evil")):
             with self.assertRaisesRegex(ValueError, "校验失败"):
                 download_release(release, "test/app")
+
+    def test_cancelled_download_does_not_leave_an_installer(self):
+        data = self.release_data()
+        release = Release("v1.1.0", "", "", data["assets"][0])
+        with tempfile.TemporaryDirectory() as parent:
+            folder = Path(parent) / "download"
+            folder.mkdir()
+            with patch("core.app_updates.urlopen", return_value=Response(b"verified installer")), \
+                    patch("core.app_updates.tempfile.mkdtemp", return_value=str(folder)):
+                with self.assertRaises(InterruptedError):
+                    download_release(release, "test/app", cancelled=iter((False, True)).__next__)
+            self.assertFalse(folder.exists())
 
     def test_unpublished_repository_has_useful_error(self):
         with patch("core.app_updates.urlopen", side_effect=HTTPError("", 404, "Not Found", None, None)):

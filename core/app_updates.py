@@ -40,15 +40,18 @@ def version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in match.groups())
 
 
-def _portable_asset(asset: dict, repository: str) -> bool:
+def _portable_asset(asset: dict, repository: str, version: str) -> bool:
     name = asset.get("name", "")
     if Path(name).name != name or "\\" in name:
         return False
     if not name.lower().endswith("-portable.exe"):
         return False
     url = urlsplit(asset.get("browser_download_url", ""))
+    prefix = f"/{repository}/releases/download/"
+    path = unquote(url.path)
     return (url.scheme == "https" and url.netloc == "github.com"
-            and unquote(url.path).startswith(f"/{repository}/releases/download/")
+            and path[:len(prefix)].lower() == prefix.lower()
+            and path[len(prefix):] == f"{version}/{name}"
             and bool(re.fullmatch(r"sha256:[a-fA-F0-9]{64}", asset.get("digest") or "")))
 
 
@@ -91,11 +94,13 @@ def _check_release_api(repository: str) -> Release:
     if data.get("draft") or data.get("prerelease"):
         raise ValueError("当前没有可用的正式版本。")
     return Release(version, f"https://github.com/{repository}/releases/latest", data.get("body") or "",
-                   next((asset for asset in data.get("assets", []) if _portable_asset(asset, repository)), None))
+                     next((asset for asset in data.get("assets", []) if _portable_asset(asset, repository, version)), None))
 
 
-def check_latest_release(repository: str) -> Release:
+def check_latest_release(repository: str, *, include_asset=False) -> Release:
     repository = normalize_repository(repository)
+    if include_asset:
+        return _check_release_api(repository)
     try:
         return _check_release_page(repository)
     except (OSError, HTTPException, ValueError):
@@ -104,10 +109,11 @@ def check_latest_release(repository: str) -> Release:
         return _check_release_api(repository)
 
 
-def download_release(release: Release, repository: str, progress=lambda value: None) -> Path:
+def download_release(release: Release, repository: str, progress=lambda value: None,
+                     *, cancelled=lambda: False) -> Path:
     repository = normalize_repository(repository)
     asset = release.asset
-    if not asset or not _portable_asset(asset, repository):
+    if not asset or not _portable_asset(asset, repository, release.version):
         raise ValueError("此版本未提供可校验的单文件便携版，请前往发布页下载。")
     size = asset.get("size", 0)
     if not isinstance(size, int) or not 0 < size <= 2 * 1024**3:
@@ -117,6 +123,8 @@ def download_release(release: Release, repository: str, progress=lambda value: N
     digest = hashlib.sha256()
     request = Request(asset["browser_download_url"], headers={"User-Agent": f"HDU-InvoiceAllInOne/{APP_VERSION}"})
     try:
+        if cancelled():
+            raise InterruptedError("已取消下载。")
         with urlopen(request, timeout=30) as response, target.open("wb") as output:
             final_url = urlsplit(response.geturl())
             if final_url.scheme != "https" or not (
@@ -124,15 +132,24 @@ def download_release(release: Release, repository: str, progress=lambda value: N
             ):
                 raise ValueError("更新文件下载地址无效。")
             received = 0
+            percentage = 0
             while chunk := response.read(256 * 1024):
+                if cancelled():
+                    raise InterruptedError("已取消下载。")
                 received += len(chunk)
                 if received > size:
                     raise ValueError("更新文件大小与发布信息不一致。")
                 output.write(chunk)
                 digest.update(chunk)
-                progress(int(received * 100 / size))
+                next_percentage = min(99, received * 100 // size)
+                if percentage != next_percentage:
+                    percentage = next_percentage
+                    progress(percentage)
+        if cancelled():
+            raise InterruptedError("已取消下载。")
         if received != size or digest.hexdigest().lower() != asset["digest"].split(":", 1)[1].lower():
             raise ValueError("更新文件校验失败，已取消更新，请重新检查。")
+        progress(100)
         return target
     except Exception:
         target.unlink(missing_ok=True)

@@ -1,4 +1,5 @@
 import json
+import sys
 from html import escape
 from copy import deepcopy
 from functools import wraps
@@ -58,8 +59,9 @@ from core.order_matcher import bind_screenshot_to_invoice, match_screenshots_to_
 from core.order_screenshot_parser import extract_paid_amount_details
 from core.pdf_parser import extract_invoice_data
 from core.recycle_bin import recycle_file
-from core.app_updates import check_latest_release, normalize_repository, version_tuple
+from core.app_updates import check_latest_release, download_release, normalize_repository, version_tuple
 from core.app_paths import load_settings, relocate_data_directory, settings_path, write_json_atomic
+from core.portable_update import launch_helper, prepare_update
 from app_version import APP_VERSION, GITHUB_REPOSITORY
 from core.stack_splitter import (
     MAX_AMOUNT,
@@ -544,14 +546,24 @@ class SaveFilterButton(QAbstractButton):
 class UpdateWorker(QThread):
     result = Signal(object)
     failed = Signal(str)
+    progress = Signal(int)
 
-    def __init__(self, repository):
+    def __init__(self, repository, *, download=False):
         super().__init__()
         self.repository = repository
+        self.download = download
 
     def run(self):
         try:
-            self.result.emit(check_latest_release(self.repository))
+            if not self.download:
+                self.result.emit(check_latest_release(self.repository))
+                return
+            release = check_latest_release(self.repository, include_asset=True)
+            if version_tuple(release.version) <= version_tuple(APP_VERSION):
+                raise ValueError("当前已是最新版本。")
+            path = download_release(release, self.repository, self.progress.emit,
+                                    cancelled=self.isInterruptionRequested)
+            self.result.emit((release, path))
         except Exception as error:
             self.failed.emit(str(error))
 
@@ -1930,6 +1942,8 @@ class MainWindow(QMainWindow):
         self._parsing_screenshots = False
         self._update_worker = None
         self._update_release = None
+        self._update_download = None
+        self._update_downloading = False
         self._stack_details_expanded = True
         self._rebuilding_stack_tree = False
 
@@ -2323,7 +2337,7 @@ class MainWindow(QMainWindow):
                 "设置页会显示当前版本；使用说明标题下的“适用版本”与其保持一致。",
                 [
                     "启动后会自动在后台检查一次正式版本，也可手动点击“检查更新”。优先通过发布网页确认版本，网页不可用时尝试备用接口；检查失败不会自动判定为最新。",
-                    "点击“前往下载”会直接在浏览器打开当前仓库的最新正式发布页，无需先检查更新；检查失败或被限流时也能使用。",
+                    "Windows 便携版发现新版本后，可点击“下载更新”，在设置中查看进度。校验通过后，先保存工作区，再点击“重启并安装”。也可点击“前往下载”打开 GitHub 发布页。",
                     "在发布页下载 Portable.exe；保存工作区并关闭旧程序后，再用下载的新版替换旧 exe。本地数据位置不变时，设置会继续保留。",
                     "在设置的“本地数据位置”可以打开文件夹或更改保存位置；现有设置会复制到新位置，原设置保留为备份，发票和报销输出目录单独管理。",
                 ],
@@ -2416,8 +2430,14 @@ class MainWindow(QMainWindow):
         self.btn_check_updates.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_check_updates.clicked.connect(self._check_updates)
         version_row.addWidget(self.btn_check_updates)
+        self.btn_install_update = QPushButton("下载更新")
+        self.btn_install_update.setObjectName("PrimaryButton")
+        self.btn_install_update.setProperty("updateAction", True)
+        self.btn_install_update.clicked.connect(self._handle_update_action)
+        self.btn_install_update.hide()
+        version_row.addWidget(self.btn_install_update)
         self.btn_github_download = QPushButton("前往下载")
-        self.btn_github_download.setObjectName("PrimaryButton")
+        self.btn_github_download.setObjectName("OutlineButton")
         self.btn_github_download.setProperty("updateAction", True)
         self.btn_github_download.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_github_download.setToolTip("在浏览器打开 GitHub 发布页，自助下载新版，无需先检查更新。")
@@ -2435,6 +2455,10 @@ class MainWindow(QMainWindow):
         self.lbl_update_status.setObjectName("HelperText")
         self.lbl_update_status.setWordWrap(True)
         version_layout.addWidget(self.lbl_update_status)
+        self.update_progress = QProgressBar()
+        self.update_progress.setAccessibleName("更新下载进度")
+        self.update_progress.hide()
+        version_layout.addWidget(self.update_progress)
         layout.addWidget(self.version_panel)
 
         data_panel = QFrame()
@@ -2544,20 +2568,24 @@ class MainWindow(QMainWindow):
 
     def _save_update_repository(self):
         value = self.edit_update_repository.text().strip()
-        if value:
-            try:
-                value = normalize_repository(value)
-            except ValueError as error:
-                self.lbl_update_status.setText(str(error))
-                self._update_release = None
-                return
+        try:
+            value = normalize_repository(value)
+        except ValueError as error:
+            self.lbl_update_status.setText(str(error))
+            self._clear_update_download()
+            self._update_release = None
+            self.btn_install_update.hide()
+            return
         if value != self.settings.get("github_repository", GITHUB_REPOSITORY):
             self.settings["github_repository"] = value
             self._save_settings()
+            self._clear_update_download()
             self._update_release = None
+            self.btn_install_update.hide()
+            self.lbl_update_status.setText("GitHub 仓库已更改，可重新检查更新。")
 
     def _check_updates(self):
-        if self._update_worker is not None and self._update_worker.isRunning():
+        if self._update_worker is not None or self._update_download is not None:
             return
         try:
             repository = normalize_repository(self.edit_update_repository.text())
@@ -2566,20 +2594,24 @@ class MainWindow(QMainWindow):
             return
         self._save_update_repository()
         self._update_release = None
+        self.btn_install_update.hide()
         self.lbl_update_status.setText("正在检查 GitHub 正式版本…")
         self._start_update_worker(UpdateWorker(repository), self._on_update_checked)
 
-    def _start_update_worker(self, worker, callback):
+    def _start_update_worker(self, worker, callback, on_error=None):
         self._update_worker = worker
         self.btn_check_updates.setEnabled(False)
         self.edit_update_repository.setEnabled(False)
         worker.result.connect(callback)
-        worker.failed.connect(self._on_update_error)
+        worker.failed.connect(on_error or self._on_update_error)
         worker.finished.connect(self._on_update_finished)
         worker.start()
 
     def _on_update_finished(self):
-        self.btn_check_updates.setEnabled(True)
+        self._update_worker = None
+        self._update_downloading = False
+        self.btn_install_update.setEnabled(True)
+        self.btn_check_updates.setEnabled(self._update_download is None)
         self.edit_update_repository.setEnabled(True)
 
     def _on_update_checked(self, release):
@@ -2587,11 +2619,94 @@ class MainWindow(QMainWindow):
         newer = version_tuple(release.version) > version_tuple(APP_VERSION)
         if not newer:
             self.lbl_update_status.setText(f"当前已是最新版本 v{APP_VERSION}。")
+        elif self._portable_update_available():
+            self.btn_install_update.setText("下载更新")
+            self.btn_install_update.show()
+            self.lbl_update_status.setText(f"发现 {release.version}，可在程序内下载更新。")
         else:
             self.lbl_update_status.setText(f"发现 {release.version}，点击“前往下载”前往发布页自助下载。")
 
     def _on_update_error(self, message):
         self.lbl_update_status.setText(f"检查未完成：{message} 仍可点击“前往下载”前往发布页。")
+
+    @staticmethod
+    def _portable_update_available():
+        return sys.platform == "win32" and getattr(sys, "frozen", False)
+
+    def _handle_update_action(self):
+        if self._update_worker is not None:
+            if self._update_downloading:
+                self._update_worker.requestInterruption()
+                self.btn_install_update.setEnabled(False)
+                self.lbl_update_status.setText("正在取消下载…")
+            return
+        if not self._portable_update_available() or self._update_release is None:
+            return
+        if self._update_download is not None:
+            self._install_downloaded_update()
+            return
+        self._save_update_repository()
+        if self._update_release is None:
+            return
+        worker = UpdateWorker(self.settings.get("github_repository", GITHUB_REPOSITORY), download=True)
+        worker.progress.connect(self._on_update_progress)
+        self._update_downloading = True
+        self.btn_install_update.setText("取消下载")
+        self.lbl_update_status.setText("正在获取更新文件…")
+        self.update_progress.setRange(0, 0)
+        self.update_progress.show()
+        self._start_update_worker(worker, self._on_update_downloaded, self._on_update_download_error)
+
+    def _on_update_progress(self, percent):
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(percent)
+        self.lbl_update_status.setText("正在验证下载结果…" if percent == 100 else "正在下载更新…")
+
+    def _on_update_downloaded(self, result):
+        self._update_download = result
+        release, _ = result
+        self.btn_install_update.setEnabled(False)
+        self.btn_install_update.setText("重启并安装")
+        self.lbl_update_status.setText(f"{release.version} 下载并校验完成。请保存工作区，然后重启并安装。")
+
+    def _on_update_download_error(self, message):
+        self.update_progress.hide()
+        self.btn_install_update.setText("下载更新")
+        self.lbl_update_status.setText(f"{message} 可重新下载，或点击“前往下载”。")
+
+    def _clear_update_download(self):
+        if self._update_download is None:
+            return
+        _, path = self._update_download
+        self._update_download = None
+        self.update_progress.hide()
+        self.btn_check_updates.setEnabled(True)
+        try:
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+        except OSError:
+            pass
+
+    def _install_downloaded_update(self):
+        if self._workspace_busy() or (self.finance_page.worker and self.finance_page.worker.isRunning()):
+            self.lbl_update_status.setText("请等当前工作区任务结束后再重启安装。")
+            return
+        release, source = self._update_download
+        choice = QMessageBox.question(self, "重启并安装更新",
+                                      f"确认工作区已保存后，关闭当前程序并安装 {release.version}？",
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if choice != QMessageBox.Yes:
+            return
+        try:
+            plan = prepare_update(source, Path(sys.executable), self.settings_path.parent,
+                                  expected_sha256=release.asset["digest"].split(":", 1)[1])
+            launch_helper(source, plan)
+        except (OSError, ValueError) as error:
+            self._clear_update_download()
+            self._on_update_download_error(str(error))
+            return
+        self._update_download = None  # The helper is using the verified executable.
+        self.close()
 
     def _open_release_page(self):
         try:
@@ -2604,11 +2719,15 @@ class MainWindow(QMainWindow):
             self.lbl_update_status.setText("无法打开浏览器，请手动访问 GitHub 仓库的 Releases 页面。")
 
     def closeEvent(self, event):
-        if self._update_worker is not None and self._update_worker.isRunning():
+        if self._update_worker is not None:
             self._switch_page(3)
-            self.lbl_update_status.setText("正在检查更新，请完成后再关闭窗口。")
+            if self._update_downloading:
+                self._handle_update_action()
+            else:
+                self.lbl_update_status.setText("正在检查更新，请完成后再关闭窗口。")
             event.ignore()
             return
+        self._clear_update_download()
         self.finance_page.shutdown()
         super().closeEvent(event)
 

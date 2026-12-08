@@ -22,19 +22,22 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def prepare_update(source: Path, target: Path, data_directory: Path) -> Path:
+def prepare_update(source: Path, target: Path, data_directory: Path, *, expected_sha256=None) -> Path:
     source, target = source.resolve(), target.resolve()
     if source == target or source.suffix.lower() != ".exe" or not target.is_file():
         raise ValueError("便携版更新文件或目标位置无效。")
     # Fail before closing the app if its directory cannot be written to.
     with tempfile.TemporaryFile(dir=target.parent):
         pass
+    digest = file_digest(source)
+    if expected_sha256 is not None and digest != expected_sha256.lower():
+        raise ValueError("已下载的更新文件校验失败，请重新下载。")
     directory = data_directory / "updates"
     directory.mkdir(parents=True, exist_ok=True)
     working = Path(tempfile.mkdtemp(prefix="update-", dir=directory))
     plan = working / "plan.json"
     write_json_atomic(plan, {"app": "HDU-InvoiceAllInOne", "source": str(source),
-                             "target": str(target), "sha256": file_digest(source)})
+                             "target": str(target), "sha256": digest})
     return plan
 
 

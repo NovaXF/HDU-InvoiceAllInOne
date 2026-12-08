@@ -38,7 +38,7 @@ migration fallback.
 
 ## Updates
 
-The settings page provides two independent actions:
+The settings page provides these update actions:
 
 - Check for updates: follows the GitHub `/releases/latest` webpage redirect using
   HEAD and compares the confirmed release tag with the current version. This path
@@ -50,8 +50,12 @@ The settings page provides two independent actions:
   `https://github.com/<owner>/<repo>/releases/latest` page in the default browser.
   No API check, newer version, asset digest, or saved workspace is required to open
   this page. Users choose the portable executable themselves.
+- Download update: on Windows portable builds, an available update can be downloaded
+  from the configured repository in the background. The settings page shows progress
+  and verifies the file size and GitHub's SHA-256 digest. After the user saves their
+  workspace and confirms the restart, the helper backs up and replaces the existing
+  executable, then starts the new version. Publish a GitHub asset ending in
+  `-Portable.exe` with a SHA-256 digest to support this flow.
 
 Save and close the application before manually replacing its executable. Preferences
-remain in the configured local data directory. The UI does not download files,
-replace executables, or restart the app. The legacy update-helper command remains
-available for compatibility with previously released clients.
+remain in the configured local data directory with either update method.
